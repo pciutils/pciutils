@@ -58,6 +58,7 @@ enum pci_access_type {
   PCI_ACCESS_AOS_EXPANSION,		/* AmigaOS Expansion library */
   PCI_ACCESS_RT_THREAD_SMART_DM,	/* RT-Thread Smart pci */
   PCI_ACCESS_MINIOS,			/* Xen MiniOS */
+  PCI_ACCESS_I386_TYPE1_EXT,		/* i386 ports, type 1 extended */
   PCI_ACCESS_MAX
 };
 
