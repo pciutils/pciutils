@@ -804,6 +804,24 @@ cap_rcec(struct device *d, int where)
 #define LMR_ERR_CNT		MASK(13, 8)
 #define LMR_MARGIN_STS	MASK(15, 14)
 
+/* Margining Receiver Number names (spec 4.2.13.1, Figure 4-35 Receiver
+   Number Assignment) - the same notation as lmr/margin_log.c. Receivers
+   are lettered in link order: Rx(A) is the Downstream Port Receiver,
+   Rx(B)..Rx(E) are the Retimer Pseudo Port Receivers and Rx(F) is the
+   Upstream Port Receiver. 000b is the broadcast encoding, 111b is
+   reserved and has no name. */
+static const char * const cap_lmr_recv_names[] = {
+  "Broadcast", "Rx(A)", "Rx(B)", "Rx(C)", "Rx(D)", "Rx(E)", "Rx(F)"
+};
+
+/* Reset (idle) encodings of the Margining Lane registers (spec 7.7.7.4
+   Table 7-82 and 7.7.7.5 Table 7-83): RecvNum 000b, Usage Model 0b and
+   Payload 9Ch with Margin Type 111b (No Command); a Lane Status register
+   which has not received any response yet defaults to Margin Type 000b
+   with Payload 00h. */
+#define LMR_LANE_NO_CMD	0x9c38
+#define LMR_STA_RESET	0x0000
+
 /* Number of Margining Lane Control/Status register pairs.
    They are implemented per lane of the link, so their count equals
    the Max Link Width advertised in the Express LNKCAP register.
@@ -833,44 +851,73 @@ cap_lmr_print_lane_ctl(unsigned int lane, u16 margin_ctl)
   unsigned int usage_model = GET_REG_MASK(margin_ctl, PCI_LMR_LANE_USAGE);
 
   printf("\t\tLaneCtl%u: RecvNum=%u", lane, recv_num);
+  if (recv_num < sizeof(cap_lmr_recv_names) / sizeof(*cap_lmr_recv_names))
+    printf(" %s", cap_lmr_recv_names[recv_num]);
   if (usage_model)
     printf(" UsageModel=%u", usage_model);
   putchar(' ');
   /* Command encoding is fixed by the PCIe spec (4.2.13, Table 4-26):
-     Type 1=Report, 2=Set, 3=Timing Step, 4=Voltage Step, 7=No Command */
+     Type 1=Report/Retimer register access, 2=Set, 3=Timing Step,
+     4=Voltage Step, 5=Vendor Defined, 7=No Command */
+  /* Report command payloads 88h-90h select the value to report */
+  static const char * const report_selectors[] = {
+    "Margin Control Capabilities", "MNumVoltageSteps", "MNumTimingSteps",
+    "MMaxTimingOffset", "MMaxVoltageOffset", "MSamplingRateVoltage",
+    "MSamplingRateTiming", "MSampleCount", "MMaxLanes"
+  };
   switch (margin_type)
     {
     case 7:
       /* No Command - the fixed idle encoding: Type=7, Payload=0x9c */
       printf("No Command");
       if (margin_pld != 0x9c)
-	printf(" Pld=%02x", margin_pld);
+        printf(" Pld=%02x", margin_pld);
       break;
     case 3:
       /* Timing Step - payload format fixed by spec (4.2.13.1.2):
-	 GoLeft (bit 14; meaningful only if the receiver supports
-	 independent left/right timing, else reserved) + NumSteps (bits 13:8) */
+         GoLeft (bit 14; meaningful only if the receiver supports
+         independent left/right timing, else reserved) + NumSteps (bits 13:8) */
       printf("Timing Step %s %u steps",
-		 (margin_ctl & LMR_T_GO_LEFT) ? "Left" : "Right",
-		 (unsigned int) GET_REG_MASK(margin_ctl, LMR_T_STEPS));
+             (margin_ctl & LMR_T_GO_LEFT) ? "Left" : "Right",
+             (unsigned int) GET_REG_MASK(margin_ctl, LMR_T_STEPS));
       break;
     case 4:
       /* Voltage Step - payload format fixed by spec (4.2.13.1.2):
-		 GoDown (bit 15; meaningful only if the receiver supports
-		 independent up/down voltage, else reserved) + NumSteps (bits 14:8) */
+         GoDown (bit 15; meaningful only if the receiver supports
+         independent up/down voltage, else reserved) + NumSteps (bits 14:8) */
       printf("Voltage Step %s %u steps",
-		 (margin_ctl & LMR_V_GO_DOWN) ? "Down" : "Up",
-		 (unsigned int) GET_REG_MASK(margin_ctl, LMR_V_STEPS));
+             (margin_ctl & LMR_V_GO_DOWN) ? "Down" : "Up",
+             (unsigned int) GET_REG_MASK(margin_ctl, LMR_V_STEPS));
       break;
     case 1:
-      /* Report - payload holds the fixed selector code (0x88..0x90)
-	 of the value to report */
-      printf("Report Sel=%02x", margin_pld);
+      /* Margin Type 001b is shared by Report commands and the optional
+         Retimer register access, told apart by the payload (spec 4.2.13
+         Table 4-26): 88h-90h select the value to report, 91h-9Fh are
+         reserved for future reports, anything else carries the offset
+         of the accessed Retimer register. */
+      if (margin_pld >= 0x88 && margin_pld <= 0x90)
+        printf("Report %s", report_selectors[margin_pld - 0x88]);
+      else if (margin_pld >= 0x91 && margin_pld <= 0x9f)
+        printf("Report Reserved Sel=%02x", margin_pld);
+      else
+        printf("Access Retimer Off=%02x", margin_pld);
       break;
     case 2:
-      /* Set - payload holds the value to set; fixed codes:
-		 0xC0|n error limit, 0x55 clear error log, 0x0F normal settings */
-      printf("Set Val=%02x", margin_pld);
+      /* Set commands (spec 4.2.13 Table 4-26): payload 0Fh returns the
+         receiver to normal settings, 55h clears its error log and
+         C0h|limit sets the Error Count Limit. */
+      if (margin_pld == 0x0f)
+        printf("Go to Normal Settings");
+      else if (margin_pld == 0x55)
+        printf("Clear Error Log");
+      else if ((margin_pld & 0xc0) == 0xc0)
+        printf("Set Error Count Limit=%u", margin_pld & 0x3f);
+      else
+        printf("Set Val=%02x", margin_pld);
+      break;
+    case 5:
+      /* Vendor defined command (spec 4.2.13 Table 4-26) */
+      printf("Vendor Defined Pld=%02x", margin_pld);
       break;
     default:
       /* Reserved type - dump raw fields */
@@ -890,13 +937,18 @@ cap_lmr_print_lane_sta(unsigned int lane, u16 margin_sta)
   static const char *margin_sts[] = {
     "Too many errors", "Set up in progress", "Margining in progress", "NAK"
   };
-  char stsbuf[16]= {0};
+  char stsbuf[16] = {0};
   unsigned int recv_num = GET_REG_MASK(margin_sta, PCI_LMR_LANE_RECVN);
   unsigned int margin_type = GET_REG_MASK(margin_sta, PCI_LMR_LANE_TYPE);
   unsigned int margin_pld = GET_REG_MASK(margin_sta, PCI_LMR_LANE_PLD);
   unsigned int usage_model = GET_REG_MASK(margin_sta, PCI_LMR_LANE_USAGE);
 
   printf("\t\tLaneSta%u: RecvNum=%u", lane, recv_num);
+  /* The response Receiver Number 000b is not a broadcast - it is the
+     No Command response encoding (Table 4-26), so name only actual
+     receivers here. */
+  if (recv_num > 0 && recv_num < sizeof(cap_lmr_recv_names) / sizeof(*cap_lmr_recv_names))
+    printf(" %s", cap_lmr_recv_names[recv_num]);
   if (usage_model)
     printf(" UsageModel=%u", usage_model);
   putchar(' ');
@@ -909,30 +961,45 @@ cap_lmr_print_lane_sta(unsigned int lane, u16 margin_sta)
       /* No Command echo - idle, no command in progress */
       printf("No Command");
       if (margin_pld != 0x9c)
-	printf(" Pld=%02x", margin_pld);
+        printf(" Pld=%02x", margin_pld);
       break;
     case 3:
     case 4:
       {
-	/* Step response - payload format fixed by spec (4.2.13.1.1):
-		   ErrCnt (bits 13:8) + MargSts (bits 15:14):
-		   00=Too many errors, 01=Set up in progress,
-		   10=Margining in progress, 11=NAK */
-	unsigned int err_cnt = GET_REG_MASK(margin_sta, LMR_ERR_CNT);
-	unsigned int marg_sts = GET_REG_MASK(margin_sta, LMR_MARGIN_STS);
+        /* Step response - payload format fixed by spec (4.2.13.1.1):
+           ErrCnt (bits 13:8) + MargSts (bits 15:14):
+           00=Too many errors, 01=Set up in progress,
+           10=Margining in progress, 11=NAK */
+        unsigned int err_cnt = GET_REG_MASK(margin_sta, LMR_ERR_CNT);
+        unsigned int marg_sts = GET_REG_MASK(margin_sta, LMR_MARGIN_STS);
 
-	printf("%s Response ErrCnt=%u MargSts=%u (%s)",
-			       (margin_type == 3) ? "Timing Step" : "Voltage Step",
-			       err_cnt, marg_sts, TABLE(margin_sts, marg_sts, stsbuf));
+        printf("%s Response ErrCnt=%u MargSts=%u (%s)",
+               (margin_type == 3) ? "Timing Step" : "Voltage Step",
+               err_cnt, marg_sts, TABLE(margin_sts, marg_sts, stsbuf));
       }
       break;
     case 1:
-      /* Report response - payload = the reported value */
+      /* The type 001b response payload is the reported value - either
+         the value requested by a Report command or the value of the
+         accessed Retimer register; the response cannot tell the two
+         encodings apart (spec 4.2.13 Table 4-26). */
       printf("Report Data=%02x", margin_pld);
       break;
     case 2:
-      /* Set echo - payload = the value that was set */
-      printf("Set Val=%02x", margin_pld);
+      /* The Set response echoes the payload that was set (spec 4.2.13
+         Table 4-26) - decode it the same way as the command. */
+      if (margin_pld == 0x0f)
+        printf("Go to Normal Settings");
+      else if (margin_pld == 0x55)
+        printf("Clear Error Log");
+      else if ((margin_pld & 0xc0) == 0xc0)
+        printf("Set Error Count Limit=%u", margin_pld & 0x3f);
+      else
+        printf("Set Val=%02x", margin_pld);
+      break;
+    case 5:
+      /* Vendor defined echo */
+      printf("Vendor Defined Pld=%02x", margin_pld);
       break;
     default:
       /* Reserved type - dump raw fields */
@@ -967,10 +1034,25 @@ cap_lmr(struct device *d, int where)
   if (!config_fetch(d, where + PCI_LMR_LANECTL, 4 * lanes))
     return;
 
-  for (unsigned int lane = 0; lane < lanes; lane++)
+  for (unsigned int lane=0; lane < lanes; lane++)
     {
-      cap_lmr_print_lane_ctl(lane, get_conf_word(d, where + PCI_LMR_LANECTL + 4 * lane));
-      cap_lmr_print_lane_sta(lane, get_conf_word(d, where + PCI_LMR_LANESTA + 4 * lane));
+      u16 ctl = get_conf_word(d, where + PCI_LMR_LANECTL + 4 * lane);
+      u16 sta = get_conf_word(d, where + PCI_LMR_LANESTA + 4 * lane);
+
+      /* An empty status register (no response ever received, spec
+         7.7.7.5 reset defaults) carries the same meaning as the No
+         Command echo - normalize it so one comparison covers both. */
+      if (sta == LMR_STA_RESET)
+        sta = LMR_LANE_NO_CMD;
+
+      /* Skip the registers still at their reset encodings - a never
+         margined x16 link would otherwise print 32 idle lines.
+         Receiver Number 000b combined with a real Margin Type is a
+         valid broadcast command, so it never matches. */
+      if (ctl != LMR_LANE_NO_CMD)
+        cap_lmr_print_lane_ctl(lane, ctl);
+      if (sta != LMR_LANE_NO_CMD)
+        cap_lmr_print_lane_sta(lane, sta);
     }
 }
 
