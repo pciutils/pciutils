@@ -458,11 +458,19 @@ show_forest(struct pci_filter *filter)
 {
   char line[LINE_BUF_SIZE];
   struct bridge *b;
+  struct bus *u;
   if (host_bridge.child)
     {
       for (b=host_bridge.child; b->prev; b=b->prev)
         b->prev->next = b;
       for (; b; b=b->next)
-        show_tree_bridge(filter, b, line, line);
+        {
+          /* Skip domains which have no device matching the filter */
+          for (u=b->first_bus; u; u=u->sibling)
+            if (check_bus_filter(filter, u))
+              break;
+          if (u)
+            show_tree_bridge(filter, b, line, line);
+        }
     }
 }
